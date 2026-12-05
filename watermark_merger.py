@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import os
+import re
+import shutil
+import tempfile
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
@@ -21,7 +24,6 @@ from src.gpu_pipeline import (
 )
 from src.subtitles import get_subtitle_words, save_transcript_cache
 from src.ui.base_app import StudioAppBase
-from watermark_studio import get_next_output_index
 
 
 def get_creation_timestamp(path: str) -> float:
@@ -49,13 +51,37 @@ def list_videos_chronological(folder: str, prefix: str) -> list[str]:
     )
 
 
+def get_next_merged_index(folder: str, prefix: str) -> int:
+    """Return the next consecutive output index based on existing numbered or merged videos."""
+    if not os.path.isdir(folder):
+        return 1
+    p_escaped = re.escape(prefix)
+    pat_num = re.compile(rf"^{p_escaped}(\d+)\.mp4$", re.IGNORECASE)
+    pat_merged = re.compile(
+        rf"^{p_escaped}(?:MERGED|UNIDO)\s*(?:\(\s*(?:del\s+)?\d+\s+(?:to|al)\s+(\d+)\s*\)|(\d+))(?:_\d+)?\.mp4$",
+        re.IGNORECASE,
+    )
+    max_idx = 0
+    for name in os.listdir(folder):
+        m = pat_num.match(name)
+        if m:
+            max_idx = max(max_idx, int(m.group(1)))
+            continue
+        m_old = pat_merged.match(name)
+        if m_old:
+            val = m_old.group(1) or m_old.group(2)
+            if val:
+                max_idx = max(max_idx, int(val))
+    return max_idx + 1
+
+
 class WatermarkMergerApp(StudioAppBase):
     """Window for batch-processing clips and concatenating them into one video."""
 
     def __init__(self) -> None:
         super().__init__(
             config_path=os.path.join(BASE_DIR, "config_unir.json"),
-            include_keep_individual=True,
+            include_keep_individual=False,
         )
         self.title("Watermark AI Studio Pro — Process & Merge")
 
@@ -66,7 +92,6 @@ class WatermarkMergerApp(StudioAppBase):
             return
 
         folder, page, profile, target_width = params
-        keep_individual = self.keep_individual_var.get()
         prefix = profile["prefix"]
 
         videos = list_videos_chronological(folder, prefix)
@@ -82,7 +107,7 @@ class WatermarkMergerApp(StudioAppBase):
 
         threading.Thread(
             target=self._run_batch,
-            args=(folder, page, profile, target_width, videos, keep_individual),
+            args=(folder, page, profile, target_width, videos),
             daemon=True,
         ).start()
 
@@ -93,39 +118,34 @@ class WatermarkMergerApp(StudioAppBase):
         profile: dict[str, Any],
         target_width: int | None,
         videos: list[str],
-        keep_individual: bool,
     ) -> None:
-        """Process clips in parallel and concatenate successful outputs chronologically."""
+        """Process clips in a temporary folder and save only the consecutive merged output."""
         prefix = profile["prefix"]
         dest_dir = resolve_output_dir(profile, folder)
         os.makedirs(dest_dir, exist_ok=True)
+        temp_clips_dir = tempfile.mkdtemp(prefix="merge_clips_")
         total_videos = len(videos)
 
         log_message(f"Starting chronological batch of {total_videos} video(s) -> {dest_dir}")
 
-        n = get_next_output_index(dest_dir, prefix)
         tasks: list[dict[str, Any]] = []
         for idx, name in enumerate(videos, start=1):
             in_path = os.path.join(folder, name)
             created_txt = datetime.fromtimestamp(get_creation_timestamp(in_path)).strftime("%Y-%m-%d %H:%M:%S")
-            out_path = os.path.join(dest_dir, f"{prefix}{n}.mp4")
-            while os.path.exists(out_path):
-                n += 1
-                out_path = os.path.join(dest_dir, f"{prefix}{n}.mp4")
+            out_path = os.path.join(temp_clips_dir, f"clip_{idx:03d}.mp4")
             tasks.append(
                 {
                     "order": idx,
                     "name": name,
                     "input": in_path,
                     "output": out_path,
-                    "number": n,
+                    "number": idx,
                     "created_at": created_txt,
                     "pct": 0.0,
                     "prog_txt": "Queued",
                     "ok": False,
                 }
             )
-            n += 1
 
         done_count = 0
         errors: list[str] = []
@@ -136,7 +156,7 @@ class WatermarkMergerApp(StudioAppBase):
         def update_status() -> None:
             if in_progress:
                 names = "   |   ".join(
-                    f"#{t['number']} {t['name']} ({t['prog_txt']})"
+                    f"Clip {t['number']} {t['name']} ({t['prog_txt']})"
                     for t in list(in_progress.values())[:2]
                 )
                 status_txt = f"Phase 1/2: Processing ({done_count}/{total_videos} done • {len(in_progress)} on GPU):"
@@ -155,7 +175,7 @@ class WatermarkMergerApp(StudioAppBase):
             if self.cancel_event.is_set():
                 return False
 
-            log_message(f"Starting #{t['number']}: {t['name']} (created: {t['created_at']})")
+            log_message(f"Starting clip {t['number']}/{total_videos}: {t['name']} (created: {t['created_at']})")
             with stats_lock:
                 t["prog_txt"] = "Preparing..."
                 in_progress[t["order"]] = t
@@ -212,76 +232,67 @@ class WatermarkMergerApp(StudioAppBase):
                 if not self.cancel_event.is_set():
                     if ok:
                         done_count += 1
-                        log_message(f"Completed #{t['number']}: {os.path.basename(t['output'])}")
+                        log_message(f"Completed clip {t['number']}/{total_videos}: {t['name']}")
                     else:
                         errors.append(t["name"])
-                        log_message(f"Failed #{t['number']}: {t['name']}")
+                        log_message(f"Failed clip {t['number']}/{total_videos}: {t['name']}")
                     update_status()
             return ok
 
-        num_workers = 2 if total_videos >= 2 else 1
-        with ThreadPoolExecutor(max_workers=num_workers) as executor:
-            futures = [executor.submit(worker_task, t) for t in tasks]
-            for f in as_completed(futures):
-                if self.cancel_event.is_set():
-                    break
-
-        if self.cancel_event.is_set():
-            self._finish_cancelled(dest_dir)
-            return
-
-        successful_clips = [t for t in tasks if t["ok"] and os.path.isfile(t["output"])]
         merged_file: str | None = None
+        try:
+            num_workers = 2 if total_videos >= 2 else 1
+            with ThreadPoolExecutor(max_workers=num_workers) as executor:
+                futures = [executor.submit(worker_task, t) for t in tasks]
+                for f in as_completed(futures):
+                    if self.cancel_event.is_set():
+                        break
 
-        if len(successful_clips) >= 2:
-            self.after(0, self.lbl_status.configure, {"text": "Phase 2/2: Merging clips in chronological order..."})
-            self.after(
-                0,
-                self.lbl_detail.configure,
-                {"text": f"Concatenating {len(successful_clips)} clips (#{successful_clips[0]['number']} ➔ #{successful_clips[-1]['number']})..."},
-            )
-            self.after(0, self.prog_bar.set, 0.90)
+            if self.cancel_event.is_set():
+                self._finish_cancelled(dest_dir)
+                return
 
-            first_num = successful_clips[0]["number"]
-            last_num = successful_clips[-1]["number"]
-            base_merged = f"{prefix}MERGED ({first_num} to {last_num})"
-            merged_file = os.path.join(dest_dir, f"{base_merged}.mp4")
+            successful_clips = [t for t in tasks if t["ok"] and os.path.isfile(t["output"])]
+            if successful_clips:
+                next_num = get_next_merged_index(dest_dir, prefix)
+                merged_file = os.path.join(dest_dir, f"{prefix}{next_num}.mp4")
+                while os.path.exists(merged_file):
+                    next_num += 1
+                    merged_file = os.path.join(dest_dir, f"{prefix}{next_num}.mp4")
 
-            suffix_idx = 1
-            while os.path.exists(merged_file):
-                merged_file = os.path.join(dest_dir, f"{base_merged}_{suffix_idx}.mp4")
-                suffix_idx += 1
+                if len(successful_clips) >= 2:
+                    self.after(0, self.lbl_status.configure, {"text": "Phase 2/2: Merging clips in chronological order..."})
+                    self.after(
+                        0,
+                        self.lbl_detail.configure,
+                        {"text": f"Concatenating {len(successful_clips)} clips into #{next_num}..."},
+                    )
+                    self.after(0, self.prog_bar.set, 0.90)
 
-            paths_to_merge = [t["output"] for t in successful_clips]
-            log_message(f"Merging {len(paths_to_merge)} clips into {os.path.basename(merged_file)}...")
-            merge_ok = merge_videos(paths_to_merge, merged_file, cancel_event=self.cancel_event, subproc_tracker=subproc_tracker)
+                    paths_to_merge = [t["output"] for t in successful_clips]
+                    log_message(f"Merging {len(paths_to_merge)} clips into {os.path.basename(merged_file)}...")
+                    merge_ok = merge_videos(paths_to_merge, merged_file, cancel_event=self.cancel_event, subproc_tracker=subproc_tracker)
+                    if merge_ok and not self.cancel_event.is_set():
+                        log_message(f"Merge completed: {os.path.basename(merged_file)}")
+                    else:
+                        log_message("Video merge failed or was cancelled.")
+                        if os.path.exists(merged_file):
+                            try:
+                                os.remove(merged_file)
+                            except Exception:
+                                pass
+                        merged_file = None
+                else:
+                    shutil.move(successful_clips[0]["output"], merged_file)
+                    log_message(f"Saved single processed video as: {os.path.basename(merged_file)}")
 
-            if merge_ok and not self.cancel_event.is_set():
-                log_message(f"Merge completed: {os.path.basename(merged_file)}")
-            else:
-                log_message("Video merge failed or was cancelled.")
-                if os.path.exists(merged_file):
-                    try:
-                        os.remove(merged_file)
-                    except Exception:
-                        pass
-                merged_file = None
+            self._cleanup_temp_files(dest_dir)
+            if DEVICE.type == "cuda":
+                torch.cuda.empty_cache()
 
-            if merged_file and not keep_individual:
-                for t in successful_clips:
-                    try:
-                        if os.path.exists(t["output"]):
-                            os.remove(t["output"])
-                    except Exception:
-                        pass
-        elif len(successful_clips) == 1:
-            merged_file = successful_clips[0]["output"]
-
-        self._cleanup_temp_files(dest_dir)
-        if DEVICE.type == "cuda":
-            torch.cuda.empty_cache()
-
-        self.after(0, self._finish_process, done_count, errors, dest_dir, merged_file, tasks, keep_individual)
+            self.after(0, self._finish_process, done_count, errors, dest_dir, merged_file, tasks)
+        finally:
+            shutil.rmtree(temp_clips_dir, ignore_errors=True)
 
     def _finish_cancelled(self, dest_dir: str) -> None:
         self._cleanup_temp_files(dest_dir)
@@ -301,7 +312,6 @@ class WatermarkMergerApp(StudioAppBase):
         dest_dir: str,
         merged_file: str | None,
         tasks: list[dict[str, Any]],
-        keep_individual: bool,
     ) -> None:
         self.prog_bar.set(1.0)
         self.btn_start.configure(state="normal")
@@ -312,7 +322,7 @@ class WatermarkMergerApp(StudioAppBase):
             self.lbl_status.configure(text="Merge completed successfully!")
             self.lbl_detail.configure(text=f"Final video: {os.path.basename(merged_file)}")
             order_detail = "\n".join(
-                f"  • #{t['number']}: {t['name']} (created: {t['created_at']})"
+                f"  • Clip {t['number']}: {t['name']} (created: {t['created_at']})"
                 for t in tasks
                 if t.get("ok")
             )
@@ -322,8 +332,6 @@ class WatermarkMergerApp(StudioAppBase):
                 f"Chronological order (oldest to newest):\n{order_detail}\n\n"
                 f"Saved in:\n{dest_dir}"
             )
-            if not keep_individual:
-                msg += "\n\n(Only the final merged video was kept per your settings)."
             if errors:
                 msg += "\n\nFailed to process:\n" + "\n".join(errors)
                 msg += "\n\n(Check Activity / Live Logs below for details)"
