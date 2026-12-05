@@ -1,0 +1,37 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+
+# Packaging and local builds
+build/
+dist/
+*.spec
+
+# Caches, logs, and temporary video files
+cache_transcripciones/
+*.log
+*.tmp.mp4
+.tmp_*
+
+# Personal configuration, local assets, and Windows launchers/shortcuts
+config.json
+config_unir.json
+logos/
+output/
+*.bat
+*.lnk
+
+# AI models and binary executables (download separately via README URLs)
+realesrgan/
+*.pth
+*.pkl
+*.bin
+*.param
+*.onnx
+*.safetensors

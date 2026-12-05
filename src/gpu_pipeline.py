@@ -1,0 +1,662 @@
+"""GPU video processing pipeline (NomosUni 4x + RIFE 60fps + FFmpeg NVENC)."""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from typing import Any, Callable, Iterator
+
+import cv2
+import numpy as np
+import torch
+from spandrel import ModelLoader
+
+from src.audio import FFMPEG, build_ffmpeg_audio_args
+from src.config import (
+    DEVICE,
+    FONTS_DIR,
+    MODEL_PATH,
+    NO_WINDOW,
+    OPTIONS,
+    OUTRO_DURATION,
+    RIFE_DIR,
+    RIFE_WEIGHTS,
+    log_message,
+)
+from src.subtitles import generate_subtitles
+
+_AI_LOCK = threading.Lock()
+AI_MODEL: Any = None
+AI_SCALE: int = 4
+_RIFE_MODEL: Any = None
+
+
+def check_nvenc() -> bool:
+    """Detect whether NVIDIA NVENC hardware encoding is available in FFmpeg."""
+    try:
+        r = subprocess.run(
+            [FFMPEG, "-f", "lavfi", "-i", "color=c=black:s=256x256:d=0.1", "-c:v", "h264_nvenc", "-f", "null", "-"],
+            capture_output=True, text=True, creationflags=NO_WINDOW,
+        )
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
+HAS_NVENC: bool = check_nvenc()
+
+
+def get_video_encoder() -> list[str]:
+    """Return video encoder flags (NVENC on GPU or libx264 CPU fallback)."""
+    if HAS_NVENC:
+        return ["-c:v", "h264_nvenc", "-cq", "19", "-preset", "p4", "-pix_fmt", "yuv420p"]
+    return ["-c:v", "libx264", "-crf", "18", "-preset", "medium", "-pix_fmt", "yuv420p"]
+
+
+def get_video_width(path: str) -> int:
+    """Extract the video width in pixels via FFmpeg."""
+    r = subprocess.run([FFMPEG, "-i", path], capture_output=True, text=True, creationflags=NO_WINDOW)
+    m = re.search(r"Video:.*?, (\d{2,5})x(\d{2,5})", r.stderr)
+    return int(m.group(1)) if m else 720
+
+
+def get_video_fps(path: str) -> str:
+    """Extract the video frame rate as a string."""
+    r = subprocess.run([FFMPEG, "-i", path], capture_output=True, text=True, creationflags=NO_WINDOW)
+    m = re.search(r"(\d+(?:\.\d+)?) fps", r.stderr)
+    return m.group(1) if m else "24"
+
+
+def _escape_filter_path(p: str) -> str:
+    return p.replace("\\", "/").replace(":", "\\:")
+
+
+def init_upscale_model() -> None:
+    """Lazily load the NomosUni 4x super-resolution model into VRAM."""
+    global AI_MODEL, AI_SCALE
+    with _AI_LOCK:
+        if AI_MODEL is None:
+            if not os.path.isfile(MODEL_PATH):
+                raise FileNotFoundError(f"AI model file not found:\n{MODEL_PATH}")
+            AI_MODEL = ModelLoader().load_from_file(MODEL_PATH).to(DEVICE).eval()
+            AI_SCALE = getattr(AI_MODEL, "scale", 4)
+
+
+def init_rife_model() -> None:
+    """Lazily load RIFE v4.25 into VRAM for 60 fps interpolation."""
+    global _RIFE_MODEL
+    with _AI_LOCK:
+        if _RIFE_MODEL is None:
+            if not os.path.isfile(RIFE_WEIGHTS):
+                raise FileNotFoundError(f"RIFE weights not found:\n{RIFE_WEIGHTS}")
+            if RIFE_DIR not in sys.path:
+                sys.path.insert(0, RIFE_DIR)
+            from rife_engine import cargar_rife
+
+            log_message("Loading 60 fps interpolation model (RIFE v4.25) on GPU...")
+            _RIFE_MODEL = cargar_rife(RIFE_WEIGHTS, DEVICE)
+            log_message("RIFE 60 fps model ready on GPU.")
+
+
+def _read_frame_tensor(p_in: subprocess.Popen, frame_bytes: int, h: int, w: int) -> torch.Tensor | None:
+    assert p_in.stdout is not None
+    raw = p_in.stdout.read(frame_bytes)
+    if len(raw) < frame_bytes:
+        return None
+    arr = np.array(np.frombuffer(raw, dtype=np.uint8).reshape((h, w, 3)), copy=True)
+    return torch.from_numpy(arr).permute(2, 0, 1).unsqueeze(0).to(DEVICE).float().div_(255.0)
+
+
+def generate_60fps_frames(
+    p_in: subprocess.Popen, w: int, h: int, fps_in: float, cancel_event: threading.Event | None = None
+) -> Iterator[tuple[torch.Tensor, int]]:
+    """Yield RGB GPU tensors interpolated to 60.0 fps using RIFE."""
+    from rife_engine import interpolar_par
+
+    frame_bytes = w * h * 3
+    t0 = _read_frame_tensor(p_in, frame_bytes, h, w)
+    if t0 is None:
+        return
+    t1 = _read_frame_tensor(p_in, frame_bytes, h, w)
+    idx0 = 0
+    k = 0
+    ratio = float(fps_in) / 60.0
+
+    while True:
+        if cancel_event and cancel_event.is_set():
+            break
+        pos = k * ratio
+        target_idx = int(pos)
+        while target_idx > idx0 and t1 is not None:
+            t0 = t1
+            t1 = _read_frame_tensor(p_in, frame_bytes, h, w)
+            idx0 += 1
+        if t1 is None:
+            if pos - idx0 < 0.99:
+                yield t0, idx0
+                k += 1
+                continue
+            break
+        alpha = pos - idx0
+        if alpha < 0.02:
+            yield t0, idx0
+        elif alpha > 0.98:
+            yield t1, idx0
+        else:
+            with _AI_LOCK, torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                interp = interpolar_par(_RIFE_MODEL, t0, t1, timestep=alpha).float()
+                if DEVICE.type == "cuda":
+                    torch.cuda.synchronize()
+            yield interp, idx0
+        k += 1
+
+
+def build_watermark_filter(
+    profile: dict[str, Any],
+    ref_width: int,
+    video_label: str,
+    logo_idx: int,
+    output_label: str | None = None,
+    ass_path: str | None = None,
+) -> str:
+    """Build the FFmpeg filter_complex string for watermark overlay and ASS subtitles."""
+    wm_width = max(2, int(ref_width * float(profile["width"])) // 2 * 2)
+    if "pos_x" in profile and "pos_y" in profile:
+        px = max(0.0, min(100.0, float(profile["pos_x"]))) / 100.0
+        py = max(0.0, min(100.0, float(profile["pos_y"]))) / 100.0
+        x = f"(W-w)*{px:.4f}"
+        y = f"(H-h)*{py:.4f}"
+    else:
+        m = int(ref_width * float(profile.get("margin", 0.08)))
+        x = str(profile["x"]).format(m=m)
+        y = str(profile["y"]).format(m=m)
+
+    out_tag = f"[{output_label}]" if output_label else ""
+    if ass_path:
+        fonts_arg = f":fontsdir='{_escape_filter_path(FONTS_DIR)}'" if os.path.isdir(FONTS_DIR) else ""
+        subs = f",ass='{_escape_filter_path(ass_path)}'{fonts_arg}"
+    else:
+        subs = ""
+
+    return (
+        f"[{logo_idx}:v]scale={wm_width}:-1,format=rgba,colorchannelmixer=aa={profile['opacity']}[wm];"
+        f"{video_label}[wm]overlay={x}:{y}{subs}{out_tag}"
+    )
+
+
+class SubprocTracker:
+    """Track active FFmpeg subprocesses for immediate cancellation."""
+
+    def __init__(self, lock: threading.Lock, proc_set: set[subprocess.Popen]) -> None:
+        self.lock = lock
+        self.proc_set = proc_set
+
+    def add(self, p: subprocess.Popen | None) -> None:
+        if p is not None:
+            with self.lock:
+                self.proc_set.add(p)
+
+    def discard(self, p: subprocess.Popen | None) -> None:
+        if p is not None:
+            with self.lock:
+                self.proc_set.discard(p)
+
+
+def _silent_remove(path: str | None) -> None:
+    if path and os.path.exists(path):
+        try:
+            os.remove(path)
+        except Exception:
+            pass
+
+
+def _finalize_atomic_output(
+    p_out: subprocess.Popen,
+    tmp_output: str,
+    final_output: str,
+    cancel_event: threading.Event | None,
+) -> bool:
+    if cancel_event and cancel_event.is_set():
+        _silent_remove(tmp_output)
+        return False
+    if p_out.returncode == 0 and os.path.exists(tmp_output):
+        for _ in range(3):
+            try:
+                os.replace(tmp_output, final_output)
+                return True
+            except Exception:
+                time.sleep(0.1)
+        return os.path.exists(final_output)
+    _silent_remove(tmp_output)
+    return False
+
+
+def _infer_ai_batch(batch_tensor: torch.Tensor) -> bytes:
+    with _AI_LOCK:
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            out_tensor = AI_MODEL(batch_tensor).float()
+            out_u8 = (out_tensor.mul(255).clamp(0, 255)).to(torch.uint8)
+            out_bytes = out_u8.permute(0, 2, 3, 1).contiguous().cpu().numpy().tobytes()
+        if DEVICE.type == "cuda":
+            torch.cuda.synchronize()
+    return out_bytes
+
+
+def _apply_watermark_60fps(
+    input_path: str,
+    output_path: str,
+    profile: dict[str, Any],
+    w: int,
+    h: int,
+    fps: float,
+    total_frames: int,
+    ass_path: str | None,
+    progress_callback: Callable[[str, int, int], None] | None = None,
+    cancel_event: threading.Event | None = None,
+    subproc_tracker: SubprocTracker | None = None,
+) -> bool:
+    init_rife_model()
+    log_message(f"Interpolating {fps:.1f} fps -> 60 fps (RIFE GPU) on {os.path.basename(input_path)}...")
+    tmp_output = output_path + ".tmp.mp4"
+    filter_v = build_watermark_filter(profile, w, "[0:v]", 2, "outv", ass_path=ass_path)
+    extra_in, filter_a, audio_maps, _ = build_ffmpeg_audio_args(input_path, 1, 3)
+    filter_total = f"{filter_v};{filter_a}" if filter_a else filter_v
+
+    p_in = subprocess.Popen(
+        [FFMPEG, "-hwaccel", "cuda", "-i", input_path, "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=30 * 10**6, creationflags=NO_WINDOW,
+    )
+    p_out = subprocess.Popen(
+        [
+            FFMPEG, "-y",
+            "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{w}x{h}", "-r", "60", "-i", "-",
+            "-i", input_path, "-i", profile["logo"], *extra_in,
+            "-filter_complex", filter_total, "-map", "[outv]", *audio_maps,
+            *get_video_encoder(), "-shortest", "-movflags", "+faststart", tmp_output,
+        ],
+        stdin=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=30 * 10**6, creationflags=NO_WINDOW,
+    )
+    if subproc_tracker is not None:
+        subproc_tracker.add(p_in)
+        subproc_tracker.add(p_out)
+
+    try:
+        assert p_out.stdin is not None
+        with torch.inference_mode():
+            for tensor, idx_in in generate_60fps_frames(p_in, w, h, fps, cancel_event):
+                if cancel_event and cancel_event.is_set():
+                    break
+                out_u8 = (tensor.mul(255).clamp(0, 255)).to(torch.uint8)
+                p_out.stdin.write(out_u8.squeeze(0).permute(1, 2, 0).contiguous().cpu().numpy().tobytes())
+                if progress_callback and total_frames > 0:
+                    pct = min(100, int((idx_in / total_frames) * 100))
+                    progress_callback(f"{idx_in}/{total_frames} ({pct}%)", idx_in, total_frames)
+        for stream, proc in ((p_in.stdout, p_in), (p_out.stdin, p_out)):
+            try:
+                if stream:
+                    stream.close()
+            except Exception:
+                pass
+            proc.wait()
+        return _finalize_atomic_output(p_out, tmp_output, output_path, cancel_event)
+    except Exception as exc:
+        log_message(f"60 fps pipeline error: {exc}")
+        for proc in (p_in, p_out):
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        _silent_remove(tmp_output)
+        return False
+    finally:
+        if subproc_tracker is not None:
+            subproc_tracker.discard(p_in)
+            subproc_tracker.discard(p_out)
+        if DEVICE.type == "cuda":
+            torch.cuda.empty_cache()
+
+
+def apply_watermark(
+    input_path: str,
+    output_path: str,
+    profile: dict[str, Any],
+    progress_callback: Callable[[str, int, int], None] | None = None,
+    cancel_event: threading.Event | None = None,
+    subproc_tracker: SubprocTracker | None = None,
+    page: str | None = None,
+    words_override: list[Any] | None = None,
+) -> bool:
+    """Apply watermark, subtitles, audio mixing, and optional 60 fps without AI upscaling."""
+    ass_path = generate_subtitles(input_path, cancel_event, page=page, words_override=words_override)
+    cap = cv2.VideoCapture(input_path)
+    w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)) or get_video_width(input_path)
+    h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)) or 1280
+    fps = cap.get(cv2.CAP_PROP_FPS) or 24.0
+    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 0
+    cap.release()
+
+    if OPTIONS["fps_60"] and os.path.isfile(RIFE_WEIGHTS) and w > 0 and h > 0 and fps < 58.0:
+        try:
+            return _apply_watermark_60fps(
+                input_path, output_path, profile, w, h, fps, total_frames, ass_path,
+                progress_callback, cancel_event, subproc_tracker,
+            )
+        finally:
+            _silent_remove(ass_path)
+
+    tmp_output = output_path + ".tmp.mp4"
+    filter_v = build_watermark_filter(profile, w, "[0:v]", 1, "outv", ass_path=ass_path)
+    extra_in, filter_a, audio_maps, _ = build_ffmpeg_audio_args(input_path, 0, 2)
+    filter_total = f"{filter_v};{filter_a}" if filter_a else filter_v
+
+    p = subprocess.Popen(
+        [
+            FFMPEG, "-y", "-i", input_path, "-i", profile["logo"], *extra_in,
+            "-filter_complex", filter_total, "-map", "[outv]", *audio_maps,
+            *get_video_encoder(), "-shortest", "-movflags", "+faststart", tmp_output,
+        ],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=NO_WINDOW,
+    )
+    if subproc_tracker is not None:
+        subproc_tracker.add(p)
+
+    try:
+        while p.poll() is None:
+            if cancel_event and cancel_event.is_set():
+                p.kill()
+                break
+            time.sleep(0.1)
+        return _finalize_atomic_output(p, tmp_output, output_path, cancel_event)
+    finally:
+        _silent_remove(ass_path)
+        if subproc_tracker is not None:
+            subproc_tracker.discard(p)
+
+
+def upscale_and_watermark(
+    input_path: str,
+    output_path: str,
+    profile: dict[str, Any],
+    target_width: int,
+    progress_callback: Callable[[str, int, int], None] | None = None,
+    cancel_event: threading.Event | None = None,
+    subproc_tracker: SubprocTracker | None = None,
+    page: str | None = None,
+    words_override: list[Any] | None = None,
+) -> bool:
+    """Upscale video with NomosUni 4x on GPU and apply watermark, subtitles, audio, and 60 fps."""
+    if get_video_width(input_path) >= target_width:
+        return apply_watermark(
+            input_path, output_path, profile, progress_callback, cancel_event,
+            subproc_tracker, page=page, words_override=words_override,
+        )
+
+    init_upscale_model()
+    ass_path = generate_subtitles(input_path, cancel_event, page=page, words_override=words_override)
+
+    cap = cv2.VideoCapture(input_path)
+    w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    fps = cap.get(cv2.CAP_PROP_FPS) or 24.0
+    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    cap.release()
+
+    if w <= 0 or h <= 0:
+        _silent_remove(ass_path)
+        return False
+
+    out_w, out_h = w * AI_SCALE, h * AI_SCALE
+    use_60fps = OPTIONS["fps_60"] and (fps < 58.0) and os.path.isfile(RIFE_WEIGHTS)
+    out_fps = 60.0 if use_60fps else fps
+    if use_60fps:
+        init_rife_model()
+        log_message(f"Interpolating {fps:.1f} fps -> 60 fps (RIFE GPU) + AI {target_width}p on {os.path.basename(input_path)}...")
+
+    filter_v = f"[0:v]scale={target_width}:-2:flags=lanczos,cas=0.7[v];" + build_watermark_filter(
+        profile, target_width, "[v]", 2, "outv", ass_path=ass_path
+    )
+    extra_in, filter_a, audio_maps, _ = build_ffmpeg_audio_args(input_path, 1, 3)
+    filter_total = f"{filter_v};{filter_a}" if filter_a else filter_v
+
+    frame_in_bytes = w * h * 3
+    tmp_output = output_path + ".tmp.mp4"
+    p_in = subprocess.Popen(
+        [FFMPEG, "-hwaccel", "cuda", "-i", input_path, "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=30 * 10**6, creationflags=NO_WINDOW,
+    )
+    p_out = subprocess.Popen(
+        [
+            FFMPEG, "-y",
+            "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{out_w}x{out_h}", "-r", str(out_fps), "-i", "-",
+            "-i", input_path, "-i", profile["logo"], *extra_in,
+            "-filter_complex", filter_total, "-map", "[outv]", *audio_maps,
+            *get_video_encoder(), "-shortest", "-movflags", "+faststart", tmp_output,
+        ],
+        stdin=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=30 * 10**6, creationflags=NO_WINDOW,
+    )
+    if subproc_tracker is not None:
+        subproc_tracker.add(p_in)
+        subproc_tracker.add(p_out)
+
+    batch_size = 2 if (w * h) <= 480 * 854 else 1
+    count = 0
+    try:
+        assert p_out.stdin is not None and p_in.stdout is not None
+        with torch.inference_mode():
+            if use_60fps:
+                batch_tensors: list[torch.Tensor] = []
+                for t_frame, idx_in in generate_60fps_frames(p_in, w, h, fps, cancel_event):
+                    if cancel_event and cancel_event.is_set():
+                        break
+                    batch_tensors.append(t_frame)
+                    if len(batch_tensors) < batch_size:
+                        continue
+                    p_out.stdin.write(_infer_ai_batch(torch.cat(batch_tensors, dim=0)))
+                    batch_tensors.clear()
+                    if progress_callback and total_frames > 0:
+                        pct = min(100, int((idx_in / total_frames) * 100))
+                        progress_callback(f"{idx_in}/{total_frames} ({pct}%)", idx_in, total_frames)
+                if batch_tensors and not (cancel_event and cancel_event.is_set()):
+                    p_out.stdin.write(_infer_ai_batch(torch.cat(batch_tensors, dim=0)))
+            else:
+                while True:
+                    if cancel_event and cancel_event.is_set():
+                        break
+                    frames = []
+                    for _ in range(batch_size):
+                        raw = p_in.stdout.read(frame_in_bytes)
+                        if len(raw) < frame_in_bytes:
+                            break
+                        frames.append(np.frombuffer(raw, dtype=np.uint8).reshape((h, w, 3)))
+                    if not frames:
+                        break
+                    batch_np = np.array(np.stack(frames, axis=0), copy=True)
+                    tensor = torch.from_numpy(batch_np).permute(0, 3, 1, 2).to(DEVICE).float().div_(255.0)
+                    p_out.stdin.write(_infer_ai_batch(tensor))
+                    count += len(frames)
+                    if progress_callback and total_frames > 0:
+                        pct = min(100, int((count / total_frames) * 100))
+                        progress_callback(f"{count}/{total_frames} ({pct}%)", count, total_frames)
+
+        for stream, proc in ((p_in.stdout, p_in), (p_out.stdin, p_out)):
+            try:
+                if stream:
+                    stream.close()
+            except Exception:
+                pass
+            proc.wait()
+        return _finalize_atomic_output(p_out, tmp_output, output_path, cancel_event)
+    except Exception as exc:
+        log_message(f"Processing pipeline error: {exc}")
+        for proc in (p_in, p_out):
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        _silent_remove(tmp_output)
+        return False
+    finally:
+        _silent_remove(ass_path)
+        if subproc_tracker is not None:
+            subproc_tracker.discard(p_in)
+            subproc_tracker.discard(p_out)
+        if DEVICE.type == "cuda":
+            torch.cuda.empty_cache()
+
+
+def append_outro(
+    video_path: str,
+    profile: dict[str, Any],
+    cancel_event: threading.Event | None = None,
+    subproc_tracker: SubprocTracker | None = None,
+) -> None:
+    """Append a 2-second fade-in logo outro clip at the end of the video."""
+    if not OPTIONS["outro"]:
+        return
+    tmp = video_path + ".outro.tmp.mp4"
+    p: subprocess.Popen | None = None
+    try:
+        info = subprocess.run([FFMPEG, "-i", video_path], capture_output=True, text=True, creationflags=NO_WINDOW).stderr
+        m = re.search(r"Video:.*?, (\d{2,5})x(\d{2,5})", info)
+        if not m:
+            return
+        w_out, h_out = int(m.group(1)) // 2 * 2, int(m.group(2)) // 2 * 2
+        fps = get_video_fps(video_path)
+        dur = OUTRO_DURATION
+        lw = max(2, int(w_out * 0.45) // 2 * 2)
+        has_audio = "Audio:" in info
+
+        fc = (
+            f"[1:v]scale={lw}:-2,format=rgba[lg];"
+            f"color=c=black:s={w_out}x{h_out}:r={fps}:d={dur}[bg];"
+            f"[bg][lg]overlay=(W-w)/2:(H-h)/2:format=auto,fade=t=in:st=0:d=0.5,format=yuv420p,setsar=1[ov];"
+            f"[0:v]scale={w_out}:{h_out},setsar=1,fps={fps},format=yuv420p[mv];"
+        )
+        if has_audio:
+            fc += (
+                "[0:a]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo[ma];"
+                f"anullsrc=r=44100:cl=stereo:d={dur},aformat=sample_fmts=fltp[oa];"
+                "[mv][ma][ov][oa]concat=n=2:v=1:a=1[v][a]"
+            )
+        else:
+            fc += "[mv][ov]concat=n=2:v=1:a=0[v]"
+
+        cmd = [
+            FFMPEG, "-y", "-i", video_path, "-loop", "1", "-t", str(dur), "-framerate", str(fps),
+            "-i", profile["logo"], "-filter_complex", fc, "-map", "[v]",
+        ]
+        if has_audio:
+            cmd += ["-map", "[a]"]
+        cmd += [*get_video_encoder()]
+        if has_audio:
+            cmd += ["-c:a", "aac", "-b:a", "192k"]
+        cmd += ["-movflags", "+faststart", tmp]
+
+        log_message(f"Appending 2s outro to {os.path.basename(video_path)}...")
+        p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=NO_WINDOW)
+        if subproc_tracker is not None:
+            subproc_tracker.add(p)
+        while p.poll() is None:
+            if cancel_event and cancel_event.is_set():
+                p.kill()
+                return
+            time.sleep(0.1)
+        if p.returncode == 0 and os.path.exists(tmp):
+            for _ in range(3):
+                try:
+                    os.replace(tmp, video_path)
+                    log_message(f"Outro appended to {os.path.basename(video_path)}.")
+                    return
+                except Exception:
+                    time.sleep(0.1)
+        else:
+            log_message("Could not append outro; keeping video without it.")
+    except Exception as exc:
+        log_message(f"Outro skipped: {exc}")
+    finally:
+        if subproc_tracker is not None and p is not None:
+            subproc_tracker.discard(p)
+        _silent_remove(tmp)
+
+
+def merge_videos(
+    input_paths: list[str],
+    output_path: str,
+    cancel_event: threading.Event | None = None,
+    subproc_tracker: SubprocTracker | None = None,
+) -> bool:
+    """Concatenate videos in the given order (stream copy or NVENC re-encode fallback)."""
+    if not input_paths:
+        return False
+    if len(input_paths) == 1:
+        try:
+            shutil.copy2(input_paths[0], output_path)
+            return True
+        except Exception:
+            return False
+
+    tmp_dir = tempfile.mkdtemp(prefix="concat_")
+    concat_txt = os.path.join(tmp_dir, "list.txt")
+    tmp_output = output_path + ".tmp.mp4"
+
+    try:
+        with open(concat_txt, "w", encoding="utf-8") as f:
+            for r in input_paths:
+                r_esc = r.replace("\\", "/").replace("'", "'\\''")
+                f.write(f"file '{r_esc}'\n")
+
+        p = subprocess.Popen(
+            [FFMPEG, "-y", "-f", "concat", "-safe", "0", "-i", concat_txt, "-c", "copy", "-movflags", "+faststart", tmp_output],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=NO_WINDOW,
+        )
+        if subproc_tracker:
+            subproc_tracker.add(p)
+        while p.poll() is None:
+            if cancel_event and cancel_event.is_set():
+                p.kill()
+                return False
+            time.sleep(0.1)
+        if subproc_tracker:
+            subproc_tracker.discard(p)
+
+        ok = p.returncode == 0 and os.path.exists(tmp_output) and os.path.getsize(tmp_output) > 1000
+        if not ok:
+            if cancel_event and cancel_event.is_set():
+                return False
+            _silent_remove(tmp_output)
+            p2 = subprocess.Popen(
+                [
+                    FFMPEG, "-y", "-f", "concat", "-safe", "0", "-i", concat_txt,
+                    *get_video_encoder(), "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", tmp_output,
+                ],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=NO_WINDOW,
+            )
+            if subproc_tracker:
+                subproc_tracker.add(p2)
+            while p2.poll() is None:
+                if cancel_event and cancel_event.is_set():
+                    p2.kill()
+                    return False
+                time.sleep(0.1)
+            if subproc_tracker:
+                subproc_tracker.discard(p2)
+            ok = p2.returncode == 0 and os.path.exists(tmp_output) and os.path.getsize(tmp_output) > 1000
+
+        if ok:
+            for _ in range(3):
+                try:
+                    os.replace(tmp_output, output_path)
+                    return True
+                except Exception:
+                    time.sleep(0.1)
+            return os.path.exists(output_path)
+        return False
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        _silent_remove(tmp_output)
