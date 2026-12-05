@@ -22,6 +22,7 @@ from src.config import (
     QUALITY_PRESETS,
     VIDEO_EXTENSIONS,
     log_message,
+    resolve_output_dir,
 )
 from src.gpu_pipeline import (
     AI_MODEL,
@@ -132,7 +133,7 @@ class WatermarkStudioApp(StudioAppBase):
     ) -> None:
         """Execute the GPU/FFmpeg pipeline across all selected videos."""
         prefix = profile["prefix"]
-        dest_dir = os.path.join(folder, "Con marca")
+        dest_dir = resolve_output_dir(profile, folder)
         os.makedirs(dest_dir, exist_ok=True)
         total_videos = len(videos)
 

@@ -19,7 +19,7 @@ import torch
 from flask import Flask, Response, jsonify, redirect, request, send_file, session
 from waitress import serve
 
-from src.config import DEVICE, MODEL_PATH, PROFILES, VIDEO_EXTENSIONS
+from src.config import DEVICE, MODEL_PATH, PROFILES, VIDEO_EXTENSIONS, resolve_output_dir
 from src.gpu_pipeline import apply_watermark, init_upscale_model, upscale_and_watermark
 from watermark_studio import get_next_output_index
 
@@ -151,7 +151,7 @@ def _run_web_job(job_id: str, page: str, quality: str, temp_files: list[str], te
     try:
         job["phase"] = "Queued..."
         with GPU_LOCK:
-            dest_dir = os.path.join(profile["dest"], datetime.now().strftime("%d%m%Y"))
+            dest_dir = resolve_output_dir(profile)
             os.makedirs(dest_dir, exist_ok=True)
 
             n = get_next_output_index(dest_dir, prefix)

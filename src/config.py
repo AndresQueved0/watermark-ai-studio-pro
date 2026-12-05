@@ -294,3 +294,14 @@ def export_watermarks() -> dict[str, dict[str, Any]]:
 def export_page_styles() -> dict[str, dict[str, Any]]:
     """Serialize subtitle styles configured per page."""
     return {k: dict(v) for k, v in PAGE_STYLES.items()}
+
+
+def resolve_output_dir(profile: dict[str, Any], input_folder: str | None = None) -> str:
+    """Resolve the dated output directory for ``profile``, falling back to ``input_folder/output``."""
+    base_dest = str(profile.get("dest", "")).strip()
+    date_folder = datetime.now().strftime("%d%m%Y")
+    if base_dest:
+        return os.path.join(base_dest, date_folder)
+    if input_folder:
+        return os.path.join(input_folder, "output", date_folder)
+    return os.path.join(OUTPUT_DIR, date_folder)

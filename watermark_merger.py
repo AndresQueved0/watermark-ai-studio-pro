@@ -11,7 +11,7 @@ from typing import Any
 
 import torch
 
-from src.config import BASE_DIR, DEVICE, OPTIONS, VIDEO_EXTENSIONS, log_message
+from src.config import BASE_DIR, DEVICE, OPTIONS, VIDEO_EXTENSIONS, log_message, resolve_output_dir
 from src.gpu_pipeline import (
     SubprocTracker,
     append_outro,
@@ -97,7 +97,7 @@ class WatermarkMergerApp(StudioAppBase):
     ) -> None:
         """Process clips in parallel and concatenate successful outputs chronologically."""
         prefix = profile["prefix"]
-        dest_dir = os.path.join(folder, "Con marca")
+        dest_dir = resolve_output_dir(profile, folder)
         os.makedirs(dest_dir, exist_ok=True)
         total_videos = len(videos)
 
