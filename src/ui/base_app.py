@@ -26,6 +26,7 @@ from src.config import (
     read_config_file,
     save_config_file,
 )
+from src.gpu_pipeline import preload_models_async
 from src.ui.style_window import SubtitleStyleWindow
 from src.ui.transcript_window import TranscriptEditorWindow
 from src.ui.watermark_window import WatermarkPreviewWindow
@@ -87,6 +88,7 @@ class StudioAppBase(ctk.CTk):
         self.is_running = False
 
         self._build_ui()
+        preload_models_async()
 
     def _card(self, parent: ctk.CTkBaseClass) -> ctk.CTkFrame:
         c = ctk.CTkFrame(parent, fg_color="#18181b", corner_radius=12, border_width=1, border_color="#27272a")

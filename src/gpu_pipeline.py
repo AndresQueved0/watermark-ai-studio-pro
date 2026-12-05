@@ -89,6 +89,22 @@ def init_upscale_model() -> None:
                 raise FileNotFoundError(f"AI model file not found:\n{MODEL_PATH}")
             AI_MODEL = ModelLoader().load_from_file(MODEL_PATH).to(DEVICE).eval()
             AI_SCALE = getattr(AI_MODEL, "scale", 4)
+            if DEVICE.type == "cuda":
+                getattr(AI_MODEL, "model", AI_MODEL).to(memory_format=torch.channels_last)
+
+
+def preload_models_async() -> None:
+    """Warm up upscale and RIFE models in a background thread at app startup."""
+    def _warm() -> None:
+        try:
+            if os.path.isfile(MODEL_PATH):
+                init_upscale_model()
+            if os.path.isfile(RIFE_WEIGHTS):
+                init_rife_model()
+        except Exception:
+            pass
+
+    threading.Thread(target=_warm, daemon=True).start()
 
 
 def init_rife_model() -> None:
@@ -308,6 +324,8 @@ class _AsyncPipeWriter:
 
 def _upscale_tensor_batch(tensor: torch.Tensor, target_size: tuple[int, int] | None = None) -> torch.Tensor:
     """Run NomosUni 4x on GPU (with optional GPU downscale) returning GPU float tensor."""
+    if DEVICE.type == "cuda":
+        tensor = tensor.to(memory_format=torch.channels_last)
     with torch.amp.autocast("cuda", dtype=torch.bfloat16):
         out_tensor = AI_MODEL(tensor).float()
         if target_size is not None and out_tensor.shape[2:] != target_size:
