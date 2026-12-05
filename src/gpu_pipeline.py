@@ -116,18 +116,40 @@ def _read_frame_tensor(p_in: subprocess.Popen, frame_bytes: int, h: int, w: int)
     return torch.from_numpy(arr).permute(2, 0, 1).unsqueeze(0).to(DEVICE).float().div_(255.0)
 
 
-def generate_60fps_frames(
-    p_in: subprocess.Popen, w: int, h: int, fps_in: float, cancel_event: threading.Event | None = None
+def _iter_raw_tensors(
+    p_in: subprocess.Popen, w: int, h: int, cancel_event: threading.Event | None = None
+) -> Iterator[tuple[int, torch.Tensor]]:
+    """Yield (frame_index, RGB GPU tensor) decoded from FFmpeg rawvideo stdout."""
+    frame_bytes = w * h * 3
+    idx = 0
+    while True:
+        if cancel_event and cancel_event.is_set():
+            break
+        t = _read_frame_tensor(p_in, frame_bytes, h, w)
+        if t is None:
+            break
+        yield idx, t
+        idx += 1
+
+
+def generate_60fps_from_tensors(
+    frame_iter: Iterator[tuple[int, torch.Tensor]],
+    fps_in: float,
+    cancel_event: threading.Event | None = None,
 ) -> Iterator[tuple[torch.Tensor, int]]:
-    """Yield RGB GPU tensors interpolated to 60.0 fps using RIFE."""
+    """Yield RGB GPU tensors interpolated to 60.0 fps from an iterator of (idx, tensor)."""
     from rife_engine import interpolar_par
 
-    frame_bytes = w * h * 3
-    t0 = _read_frame_tensor(p_in, frame_bytes, h, w)
-    if t0 is None:
+    try:
+        idx0, t0 = next(frame_iter)
+    except StopIteration:
         return
-    t1 = _read_frame_tensor(p_in, frame_bytes, h, w)
-    idx0 = 0
+    try:
+        _, t1 = next(frame_iter)
+    except StopIteration:
+        yield t0, idx0
+        return
+
     k = 0
     ratio = float(fps_in) / 60.0
 
@@ -138,8 +160,11 @@ def generate_60fps_frames(
         target_idx = int(pos)
         while target_idx > idx0 and t1 is not None:
             t0 = t1
-            t1 = _read_frame_tensor(p_in, frame_bytes, h, w)
             idx0 += 1
+            try:
+                _, t1 = next(frame_iter)
+            except StopIteration:
+                t1 = None
         if t1 is None:
             if pos - idx0 < 0.99:
                 yield t0, idx0
@@ -156,6 +181,13 @@ def generate_60fps_frames(
                 interp = interpolar_par(_RIFE_MODEL, t0, t1, timestep=alpha).float()
             yield interp, idx0
         k += 1
+
+
+def generate_60fps_frames(
+    p_in: subprocess.Popen, w: int, h: int, fps_in: float, cancel_event: threading.Event | None = None
+) -> Iterator[tuple[torch.Tensor, int]]:
+    """Yield RGB GPU tensors interpolated to 60.0 fps using RIFE."""
+    return generate_60fps_from_tensors(_iter_raw_tensors(p_in, w, h, cancel_event), fps_in, cancel_event)
 
 
 def build_watermark_filter(
@@ -274,28 +306,43 @@ class _AsyncPipeWriter:
             raise self._error
 
 
-def _run_ai_tensor(tensor: torch.Tensor, target_size: tuple[int, int] | None = None) -> bytes:
+def _upscale_tensor_batch(tensor: torch.Tensor, target_size: tuple[int, int] | None = None) -> torch.Tensor:
+    """Run NomosUni 4x on GPU (with optional GPU downscale) returning GPU float tensor."""
     with torch.amp.autocast("cuda", dtype=torch.bfloat16):
         out_tensor = AI_MODEL(tensor).float()
         if target_size is not None and out_tensor.shape[2:] != target_size:
             out_tensor = F.interpolate(
                 out_tensor, size=target_size, mode="bicubic", align_corners=False, antialias=True
             )
-        out_u8 = (out_tensor.mul_(255).clamp_(0, 255)).to(torch.uint8)
-        return out_u8.permute(0, 2, 3, 1).contiguous().cpu().numpy().tobytes()
+        return out_tensor
 
 
-def _infer_ai_batch(batch_tensor: torch.Tensor, target_size: tuple[int, int] | None = None) -> bytes:
-    """Run NomosUni 4x inference (with optional GPU downscale and OOM single-frame fallback)."""
+def _tensor_to_uint8_bytes(tensor: torch.Tensor) -> bytes:
+    """Convert a (N, C, H, W) float [0,1] GPU tensor to tightly packed RGB uint8 bytes."""
+    out_u8 = (tensor.mul(255).clamp_(0, 255)).to(torch.uint8)
+    return out_u8.permute(0, 2, 3, 1).contiguous().cpu().numpy().tobytes()
+
+
+def _run_ai_tensor(tensor: torch.Tensor, target_size: tuple[int, int] | None = None) -> bytes:
+    return _tensor_to_uint8_bytes(_upscale_tensor_batch(tensor, target_size))
+
+
+def _infer_ai_batch_gpu(batch_tensor: torch.Tensor, target_size: tuple[int, int] | None = None) -> torch.Tensor:
+    """Run NomosUni 4x returning a GPU tensor with OOM single-frame fallback."""
     with _UPSCALE_LOCK:
         try:
-            return _run_ai_tensor(batch_tensor, target_size)
+            return _upscale_tensor_batch(batch_tensor, target_size)
         except torch.cuda.OutOfMemoryError:
             if batch_tensor.shape[0] <= 1:
                 raise
             torch.cuda.empty_cache()
-            chunks = [_run_ai_tensor(batch_tensor[i : i + 1], target_size) for i in range(batch_tensor.shape[0])]
-            return b"".join(chunks)
+            parts = [_upscale_tensor_batch(batch_tensor[i : i + 1], target_size) for i in range(batch_tensor.shape[0])]
+            return torch.cat(parts, dim=0)
+
+
+def _infer_ai_batch(batch_tensor: torch.Tensor, target_size: tuple[int, int] | None = None) -> bytes:
+    """Run NomosUni 4x inference returning RGB bytes (with OOM single-frame fallback)."""
+    return _tensor_to_uint8_bytes(_infer_ai_batch_gpu(batch_tensor, target_size))
 
 
 def _apply_watermark_60fps(
@@ -512,20 +559,33 @@ def upscale_and_watermark(
         writer = _AsyncPipeWriter(p_out.stdin)
         with torch.inference_mode():
             if use_60fps:
-                batch_tensors: list[torch.Tensor] = []
-                for t_frame, idx_in in generate_60fps_frames(p_in, w, h, fps, cancel_event):
+                def _iter_upscaled_frames() -> Iterator[tuple[int, torch.Tensor]]:
+                    idx_out = 0
+                    while True:
+                        if cancel_event and cancel_event.is_set():
+                            break
+                        frames = []
+                        for _ in range(batch_size):
+                            raw = p_in.stdout.read(frame_in_bytes)
+                            if len(raw) < frame_in_bytes:
+                                break
+                            frames.append(np.frombuffer(raw, dtype=np.uint8).reshape((h, w, 3)))
+                        if not frames:
+                            break
+                        batch_np = np.array(np.stack(frames, axis=0), copy=True)
+                        tensor = torch.from_numpy(batch_np).permute(0, 3, 1, 2).to(DEVICE).float().div_(255.0)
+                        up_batch = _infer_ai_batch_gpu(tensor, target_size)
+                        for b_i in range(up_batch.shape[0]):
+                            yield idx_out, up_batch[b_i : b_i + 1]
+                            idx_out += 1
+
+                for t_frame, idx_in in generate_60fps_from_tensors(_iter_upscaled_frames(), fps, cancel_event):
                     if cancel_event and cancel_event.is_set():
                         break
-                    batch_tensors.append(t_frame)
-                    if len(batch_tensors) < batch_size:
-                        continue
-                    writer.write(_infer_ai_batch(torch.cat(batch_tensors, dim=0), target_size))
-                    batch_tensors.clear()
+                    writer.write(_tensor_to_uint8_bytes(t_frame))
                     if progress_callback and total_frames > 0:
                         pct = min(100, int((idx_in / total_frames) * 100))
                         progress_callback(f"{idx_in}/{total_frames} ({pct}%)", idx_in, total_frames)
-                if batch_tensors and not (cancel_event and cancel_event.is_set()):
-                    writer.write(_infer_ai_batch(torch.cat(batch_tensors, dim=0), target_size))
             else:
                 while True:
                     if cancel_event and cancel_event.is_set():
