@@ -342,7 +342,10 @@ class StudioAppBase(ctk.CTk):
             win.load_page(self.page_var.get())
             win.focus()
             return
-        self.style_window = SubtitleStyleWindow(self, self.folder_var.get(), self.page_var.get(), self._save_preferences)
+        self.style_window = SubtitleStyleWindow(
+            self, self.folder_var.get(), self.page_var.get(),
+            self._save_preferences, on_page_change=self._sync_page_from_style,
+        )
 
     def _open_watermark_editor(self) -> None:
         win = getattr(self, "watermark_window", None)
@@ -368,6 +371,14 @@ class StudioAppBase(ctk.CTk):
             self.page_var.set(page)
             self._save_preferences()
             win = getattr(self, "style_window", None)
+            if win is not None and win.winfo_exists():
+                win.load_page(page)
+
+    def _sync_page_from_style(self, page: str) -> None:
+        if page in PROFILES and self.page_var.get() != page:
+            self.page_var.set(page)
+            self._save_preferences()
+            win = getattr(self, "watermark_window", None)
             if win is not None and win.winfo_exists():
                 win.load_page(page)
 
@@ -433,6 +444,15 @@ class StudioAppBase(ctk.CTk):
             data["keep_individual"] = self.keep_individual_var.get()
         save_config_file(self.config_path, data)
 
+        # Keep page_styles and watermarks synchronized across both desktop apps.
+        sibling_name = "config.json" if os.path.basename(self.config_path) == "config_unir.json" else "config_unir.json"
+        sibling_path = os.path.join(os.path.dirname(self.config_path), sibling_name)
+        sibling_data = read_config_file(sibling_path)
+        if sibling_data or os.path.exists(sibling_path):
+            sibling_data["page_styles"] = data["page_styles"]
+            sibling_data["watermarks"] = data["watermarks"]
+            save_config_file(sibling_path, sibling_data)
+
     def _request_transcript_edit(self, video_name: str, words: list[Any]) -> list[Any]:
         res_box: list[list[Any]] = [words]
         ev = threading.Event()
@@ -448,6 +468,13 @@ class StudioAppBase(ctk.CTk):
         return res_box[0]
 
     def _validate_start(self) -> tuple[str, str, dict[str, Any], int | None] | None:
+        # Reload latest page styles and watermarks in case the sibling app updated them.
+        latest = read_config_file(self.config_path)
+        if latest:
+            apply_global_config(
+                {k: latest[k] for k in ("page_styles", "estilos_pagina", "watermarks", "marcas") if k in latest}
+            )
+
         folder = self.folder_var.get()
         page = self.page_var.get()
         profile = PROFILES[page]

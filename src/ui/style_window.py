@@ -21,12 +21,20 @@ from src.preview import (
 class SubtitleStyleWindow(ctk.CTkToplevel):
     """Customize subtitle color, font, size, outline, shadow, and box per page."""
 
-    def __init__(self, master: ctk.CTk, folder: str, initial_page: str, on_close: Callable[[], None]) -> None:
+    def __init__(
+        self,
+        master: ctk.CTk,
+        folder: str,
+        initial_page: str,
+        on_close: Callable[[], None],
+        on_page_change: Callable[[str], None] | None = None,
+    ) -> None:
         super().__init__(master)
         self.title("Subtitle & Font Studio")
         self.geometry("780x690")
         self.resizable(False, False)
         self.on_close = on_close
+        self.on_page_change = on_page_change
         self.folder = folder
         self.current_page = initial_page if initial_page in PROFILES else next(iter(PROFILES))
         self.static_bg = prepare_preview_background(extract_sample_frame(folder))
@@ -71,7 +79,7 @@ class SubtitleStyleWindow(ctk.CTkToplevel):
         f_pg = ctk.CTkFrame(panel, fg_color="transparent")
         f_pg.pack(fill="x", pady=(0, 8))
         ctk.CTkLabel(f_pg, text="Style for page:", font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold")).pack(side="left")
-        self.page_menu = ctk.CTkOptionMenu(f_pg, values=list(PROFILES.keys()), command=self.load_page)
+        self.page_menu = ctk.CTkOptionMenu(f_pg, values=list(PROFILES.keys()), command=self._select_page)
         self.page_menu.set(self.current_page)
         self.page_menu.pack(side="right")
 
@@ -168,6 +176,11 @@ class SubtitleStyleWindow(ctk.CTkToplevel):
         s = ctk.CTkSlider(parent, from_=vmin, to=vmax, number_of_steps=steps, command=self._on_change)
         s.pack(fill="x", padx=pad_x, pady=(1, 6))
         return lbl, s
+
+    def _select_page(self, name: str) -> None:
+        self.load_page(name)
+        if self.on_page_change:
+            self.on_page_change(name)
 
     def load_page(self, name: str) -> None:
         """Load the saved subtitle style for ``name`` into all controls."""

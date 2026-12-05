@@ -158,7 +158,11 @@ def generate_subtitles(
         font_ass = f_info["ass"]
         bold_ass = f_info.get("bold", -1)
 
-        log_message(f"Building subtitles ({style.get('font')}) for {os.path.basename(input_path)}...")
+        log_message(
+            f"Building subtitles [{page or 'default'}] for {os.path.basename(input_path)}: "
+            f"font={style.get('font')}, size={style.get('size')}%, pos={style.get('position')}%, "
+            f"color={style.get('color')}, box={style.get('box')}"
+        )
         play_x = 1080
         play_y = int(round(play_x * h / w))
         fs = int(play_y * float(style["size"]) / 100)
