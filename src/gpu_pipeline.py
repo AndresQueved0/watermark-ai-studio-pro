@@ -90,7 +90,7 @@ def init_upscale_model() -> None:
             AI_MODEL = ModelLoader().load_from_file(MODEL_PATH).to(DEVICE).eval()
             AI_SCALE = getattr(AI_MODEL, "scale", 4)
             if DEVICE.type == "cuda":
-                getattr(AI_MODEL, "model", AI_MODEL).to(memory_format=torch.channels_last)
+                getattr(AI_MODEL, "model", AI_MODEL).to(memory_format=torch.channels_last).half()
 
 
 def preload_models_async() -> None:
@@ -323,16 +323,55 @@ class _AsyncPipeWriter:
 
 
 def _upscale_tensor_batch(tensor: torch.Tensor, target_size: tuple[int, int] | None = None) -> torch.Tensor:
-    """Run NomosUni 4x on GPU (with optional GPU downscale) returning GPU float tensor."""
+    """Run NomosUni 4x in native FP16 on CUDA (with optional GPU downscale)."""
     if DEVICE.type == "cuda":
-        tensor = tensor.to(memory_format=torch.channels_last)
-    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-        out_tensor = AI_MODEL(tensor).float()
-        if target_size is not None and out_tensor.shape[2:] != target_size:
-            out_tensor = F.interpolate(
-                out_tensor, size=target_size, mode="bicubic", align_corners=False, antialias=True
-            )
-        return out_tensor
+        tensor = tensor.to(memory_format=torch.channels_last).half()
+    out_tensor = AI_MODEL(tensor).float()
+    if target_size is not None and out_tensor.shape[2:] != target_size:
+        out_tensor = F.interpolate(
+            out_tensor, size=target_size, mode="bicubic", align_corners=False, antialias=True
+        )
+    return out_tensor
+
+
+def _iter_raw_batches(
+    p_in: subprocess.Popen,
+    w: int,
+    h: int,
+    batch_size: int,
+    cancel_event: threading.Event | None = None,
+) -> Iterator[torch.Tensor]:
+    """Prefetch decoded RGB batches in a background thread using pinned CPU memory."""
+    assert p_in.stdout is not None
+    frame_bytes = w * h * 3
+    use_pinned = DEVICE.type == "cuda"
+    q: queue.Queue[torch.Tensor | None] = queue.Queue(maxsize=3)
+
+    def _reader() -> None:
+        try:
+            while not (cancel_event and cancel_event.is_set()):
+                frames = []
+                for _ in range(batch_size):
+                    raw = p_in.stdout.read(frame_bytes)
+                    if len(raw) < frame_bytes:
+                        break
+                    frames.append(np.frombuffer(raw, dtype=np.uint8).reshape((h, w, 3)))
+                if not frames:
+                    break
+                batch_np = np.array(np.stack(frames, axis=0), copy=True)
+                t = torch.from_numpy(batch_np).permute(0, 3, 1, 2).float().div_(255.0)
+                if use_pinned:
+                    t = t.pin_memory()
+                q.put(t)
+        finally:
+            q.put(None)
+
+    threading.Thread(target=_reader, daemon=True).start()
+    while True:
+        item = q.get()
+        if item is None:
+            break
+        yield item.to(DEVICE, non_blocking=use_pinned)
 
 
 def _tensor_to_uint8_bytes(tensor: torch.Tensor) -> bytes:
@@ -579,19 +618,7 @@ def upscale_and_watermark(
             if use_60fps:
                 def _iter_upscaled_frames() -> Iterator[tuple[int, torch.Tensor]]:
                     idx_out = 0
-                    while True:
-                        if cancel_event and cancel_event.is_set():
-                            break
-                        frames = []
-                        for _ in range(batch_size):
-                            raw = p_in.stdout.read(frame_in_bytes)
-                            if len(raw) < frame_in_bytes:
-                                break
-                            frames.append(np.frombuffer(raw, dtype=np.uint8).reshape((h, w, 3)))
-                        if not frames:
-                            break
-                        batch_np = np.array(np.stack(frames, axis=0), copy=True)
-                        tensor = torch.from_numpy(batch_np).permute(0, 3, 1, 2).to(DEVICE).float().div_(255.0)
+                    for tensor in _iter_raw_batches(p_in, w, h, batch_size, cancel_event):
                         up_batch = _infer_ai_batch_gpu(tensor, target_size)
                         for b_i in range(up_batch.shape[0]):
                             yield idx_out, up_batch[b_i : b_i + 1]
@@ -605,21 +632,11 @@ def upscale_and_watermark(
                         pct = min(100, int((idx_in / total_frames) * 100))
                         progress_callback(f"{idx_in}/{total_frames} ({pct}%)", idx_in, total_frames)
             else:
-                while True:
+                for tensor in _iter_raw_batches(p_in, w, h, batch_size, cancel_event):
                     if cancel_event and cancel_event.is_set():
                         break
-                    frames = []
-                    for _ in range(batch_size):
-                        raw = p_in.stdout.read(frame_in_bytes)
-                        if len(raw) < frame_in_bytes:
-                            break
-                        frames.append(np.frombuffer(raw, dtype=np.uint8).reshape((h, w, 3)))
-                    if not frames:
-                        break
-                    batch_np = np.array(np.stack(frames, axis=0), copy=True)
-                    tensor = torch.from_numpy(batch_np).permute(0, 3, 1, 2).to(DEVICE).float().div_(255.0)
                     writer.write(_infer_ai_batch(tensor, target_size))
-                    count += len(frames)
+                    count += int(tensor.shape[0])
                     if progress_callback and total_frames > 0:
                         pct = min(100, int((count / total_frames) * 100))
                         progress_callback(f"{count}/{total_frames} ({pct}%)", count, total_frames)
