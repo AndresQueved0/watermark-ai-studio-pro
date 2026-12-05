@@ -31,7 +31,7 @@ class SubtitleStyleWindow(ctk.CTkToplevel):
     ) -> None:
         super().__init__(master)
         self.title("Subtitle & Font Studio")
-        self.geometry("780x690")
+        self.geometry("860x700")
         self.resizable(False, False)
         self.on_close = on_close
         self.on_page_change = on_page_change
@@ -79,7 +79,7 @@ class SubtitleStyleWindow(ctk.CTkToplevel):
         f_pg = ctk.CTkFrame(panel, fg_color="transparent")
         f_pg.pack(fill="x", pady=(0, 8))
         ctk.CTkLabel(f_pg, text="Style for page:", font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold")).pack(side="left")
-        self.page_menu = ctk.CTkOptionMenu(f_pg, values=list(PROFILES.keys()), command=self._select_page)
+        self.page_menu = ctk.CTkOptionMenu(f_pg, values=list(PROFILES.keys()), width=190, command=self._select_page)
         self.page_menu.set(self.current_page)
         self.page_menu.pack(side="right")
 

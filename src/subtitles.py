@@ -165,7 +165,8 @@ def generate_subtitles(
         )
         play_x = 1080
         play_y = int(round(play_x * h / w))
-        fs = int(play_y * float(style["size"]) / 100)
+        # Scale ASS Fontsize by 1.48 so libass cap-height matches the PIL preview 1:1.
+        fs = int(round(play_y * float(style["size"]) / 100 * 1.48))
         outline = max(0, int(round(fs * float(style.get("outline", 9)) / 100)))
         shadow = max(0, int(style.get("shadow", 2)))
         mv = int(play_y * float(style["position"]) / 100)
