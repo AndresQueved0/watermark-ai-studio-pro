@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import queue
 import re
 import shutil
 import subprocess
@@ -15,6 +16,7 @@ from typing import Any, Callable, Iterator
 import cv2
 import numpy as np
 import torch
+import torch.nn.functional as F
 from spandrel import ModelLoader
 
 from src.audio import FFMPEG, build_ffmpeg_audio_args
@@ -31,7 +33,8 @@ from src.config import (
 )
 from src.subtitles import generate_subtitles
 
-_AI_LOCK = threading.Lock()
+_UPSCALE_LOCK = threading.Lock()
+_RIFE_LOCK = threading.Lock()
 AI_MODEL: Any = None
 AI_SCALE: int = 4
 _RIFE_MODEL: Any = None
@@ -80,7 +83,7 @@ def _escape_filter_path(p: str) -> str:
 def init_upscale_model() -> None:
     """Lazily load the NomosUni 4x super-resolution model into VRAM."""
     global AI_MODEL, AI_SCALE
-    with _AI_LOCK:
+    with _UPSCALE_LOCK:
         if AI_MODEL is None:
             if not os.path.isfile(MODEL_PATH):
                 raise FileNotFoundError(f"AI model file not found:\n{MODEL_PATH}")
@@ -91,7 +94,7 @@ def init_upscale_model() -> None:
 def init_rife_model() -> None:
     """Lazily load RIFE v4.25 into VRAM for 60 fps interpolation."""
     global _RIFE_MODEL
-    with _AI_LOCK:
+    with _RIFE_LOCK:
         if _RIFE_MODEL is None:
             if not os.path.isfile(RIFE_WEIGHTS):
                 raise FileNotFoundError(f"RIFE weights not found:\n{RIFE_WEIGHTS}")
@@ -149,10 +152,8 @@ def generate_60fps_frames(
         elif alpha > 0.98:
             yield t1, idx0
         else:
-            with _AI_LOCK, torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            with _RIFE_LOCK, torch.amp.autocast("cuda", dtype=torch.bfloat16):
                 interp = interpolar_par(_RIFE_MODEL, t0, t1, timestep=alpha).float()
-                if DEVICE.type == "cuda":
-                    torch.cuda.synchronize()
             yield interp, idx0
         k += 1
 
@@ -237,15 +238,64 @@ def _finalize_atomic_output(
     return False
 
 
-def _infer_ai_batch(batch_tensor: torch.Tensor) -> bytes:
-    with _AI_LOCK:
-        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-            out_tensor = AI_MODEL(batch_tensor).float()
-            out_u8 = (out_tensor.mul(255).clamp(0, 255)).to(torch.uint8)
-            out_bytes = out_u8.permute(0, 2, 3, 1).contiguous().cpu().numpy().tobytes()
-        if DEVICE.type == "cuda":
-            torch.cuda.synchronize()
-    return out_bytes
+class _AsyncPipeWriter:
+    """Write raw video frame chunks to FFmpeg stdin in a background thread."""
+
+    def __init__(self, stream: Any, max_queued: int = 4) -> None:
+        self._stream = stream
+        self._queue: queue.Queue[bytes | None] = queue.Queue(maxsize=max_queued)
+        self._error: BaseException | None = None
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        try:
+            while True:
+                chunk = self._queue.get()
+                if chunk is None:
+                    break
+                self._stream.write(chunk)
+        except BaseException as exc:
+            self._error = exc
+
+    def write(self, data: bytes) -> None:
+        if self._error is not None:
+            raise self._error
+        self._queue.put(data)
+
+    def close(self) -> None:
+        self._queue.put(None)
+        self._thread.join(timeout=30.0)
+        try:
+            self._stream.close()
+        except Exception:
+            pass
+        if self._error is not None:
+            raise self._error
+
+
+def _run_ai_tensor(tensor: torch.Tensor, target_size: tuple[int, int] | None = None) -> bytes:
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        out_tensor = AI_MODEL(tensor).float()
+        if target_size is not None and out_tensor.shape[2:] != target_size:
+            out_tensor = F.interpolate(
+                out_tensor, size=target_size, mode="bicubic", align_corners=False, antialias=True
+            )
+        out_u8 = (out_tensor.mul_(255).clamp_(0, 255)).to(torch.uint8)
+        return out_u8.permute(0, 2, 3, 1).contiguous().cpu().numpy().tobytes()
+
+
+def _infer_ai_batch(batch_tensor: torch.Tensor, target_size: tuple[int, int] | None = None) -> bytes:
+    """Run NomosUni 4x inference (with optional GPU downscale and OOM single-frame fallback)."""
+    with _UPSCALE_LOCK:
+        try:
+            return _run_ai_tensor(batch_tensor, target_size)
+        except torch.cuda.OutOfMemoryError:
+            if batch_tensor.shape[0] <= 1:
+                raise
+            torch.cuda.empty_cache()
+            chunks = [_run_ai_tensor(batch_tensor[i : i + 1], target_size) for i in range(batch_tensor.shape[0])]
+            return b"".join(chunks)
 
 
 def _apply_watermark_60fps(
@@ -286,18 +336,22 @@ def _apply_watermark_60fps(
         subproc_tracker.add(p_in)
         subproc_tracker.add(p_out)
 
+    writer: _AsyncPipeWriter | None = None
     try:
         assert p_out.stdin is not None
+        writer = _AsyncPipeWriter(p_out.stdin)
         with torch.inference_mode():
             for tensor, idx_in in generate_60fps_frames(p_in, w, h, fps, cancel_event):
                 if cancel_event and cancel_event.is_set():
                     break
                 out_u8 = (tensor.mul(255).clamp(0, 255)).to(torch.uint8)
-                p_out.stdin.write(out_u8.squeeze(0).permute(1, 2, 0).contiguous().cpu().numpy().tobytes())
+                writer.write(out_u8.squeeze(0).permute(1, 2, 0).contiguous().cpu().numpy().tobytes())
                 if progress_callback and total_frames > 0:
                     pct = min(100, int((idx_in / total_frames) * 100))
                     progress_callback(f"{idx_in}/{total_frames} ({pct}%)", idx_in, total_frames)
-        for stream, proc in ((p_in.stdout, p_in), (p_out.stdin, p_out)):
+        writer.close()
+        writer = None
+        for stream, proc in ((p_in.stdout, p_in), (None, p_out)):
             try:
                 if stream:
                     stream.close()
@@ -412,13 +466,19 @@ def upscale_and_watermark(
         return False
 
     out_w, out_h = w * AI_SCALE, h * AI_SCALE
+    target_h = max(2, int(round(h * target_width / w)) // 2 * 2)
+    gpu_downscale = out_w > target_width
+    pipe_w, pipe_h = (target_width, target_h) if gpu_downscale else (out_w, out_h)
+    target_size = (target_h, target_width) if gpu_downscale else None
+
     use_60fps = OPTIONS["fps_60"] and (fps < 58.0) and os.path.isfile(RIFE_WEIGHTS)
     out_fps = 60.0 if use_60fps else fps
     if use_60fps:
         init_rife_model()
         log_message(f"Interpolating {fps:.1f} fps -> 60 fps (RIFE GPU) + AI {target_width}p on {os.path.basename(input_path)}...")
 
-    filter_v = f"[0:v]scale={target_width}:-2:flags=lanczos,cas=0.7[v];" + build_watermark_filter(
+    pre_scale = "[0:v]cas=0.7[v];" if gpu_downscale else f"[0:v]scale={target_width}:-2:flags=lanczos,cas=0.7[v];"
+    filter_v = pre_scale + build_watermark_filter(
         profile, target_width, "[v]", 2, "outv", ass_path=ass_path
     )
     extra_in, filter_a, audio_maps, _ = build_ffmpeg_audio_args(input_path, 1, 3)
@@ -433,7 +493,7 @@ def upscale_and_watermark(
     p_out = subprocess.Popen(
         [
             FFMPEG, "-y",
-            "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{out_w}x{out_h}", "-r", str(out_fps), "-i", "-",
+            "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{pipe_w}x{pipe_h}", "-r", str(out_fps), "-i", "-",
             "-i", input_path, "-i", profile["logo"], *extra_in,
             "-filter_complex", filter_total, "-map", "[outv]", *audio_maps,
             *get_video_encoder(), "-shortest", "-movflags", "+faststart", tmp_output,
@@ -444,10 +504,12 @@ def upscale_and_watermark(
         subproc_tracker.add(p_in)
         subproc_tracker.add(p_out)
 
-    batch_size = 2 if (w * h) <= 480 * 854 else 1
+    batch_size = 4 if (w * h) <= 480 * 854 else (2 if (w * h) <= 720 * 1280 else 1)
     count = 0
+    writer: _AsyncPipeWriter | None = None
     try:
         assert p_out.stdin is not None and p_in.stdout is not None
+        writer = _AsyncPipeWriter(p_out.stdin)
         with torch.inference_mode():
             if use_60fps:
                 batch_tensors: list[torch.Tensor] = []
@@ -457,13 +519,13 @@ def upscale_and_watermark(
                     batch_tensors.append(t_frame)
                     if len(batch_tensors) < batch_size:
                         continue
-                    p_out.stdin.write(_infer_ai_batch(torch.cat(batch_tensors, dim=0)))
+                    writer.write(_infer_ai_batch(torch.cat(batch_tensors, dim=0), target_size))
                     batch_tensors.clear()
                     if progress_callback and total_frames > 0:
                         pct = min(100, int((idx_in / total_frames) * 100))
                         progress_callback(f"{idx_in}/{total_frames} ({pct}%)", idx_in, total_frames)
                 if batch_tensors and not (cancel_event and cancel_event.is_set()):
-                    p_out.stdin.write(_infer_ai_batch(torch.cat(batch_tensors, dim=0)))
+                    writer.write(_infer_ai_batch(torch.cat(batch_tensors, dim=0), target_size))
             else:
                 while True:
                     if cancel_event and cancel_event.is_set():
@@ -478,13 +540,15 @@ def upscale_and_watermark(
                         break
                     batch_np = np.array(np.stack(frames, axis=0), copy=True)
                     tensor = torch.from_numpy(batch_np).permute(0, 3, 1, 2).to(DEVICE).float().div_(255.0)
-                    p_out.stdin.write(_infer_ai_batch(tensor))
+                    writer.write(_infer_ai_batch(tensor, target_size))
                     count += len(frames)
                     if progress_callback and total_frames > 0:
                         pct = min(100, int((count / total_frames) * 100))
                         progress_callback(f"{count}/{total_frames} ({pct}%)", count, total_frames)
 
-        for stream, proc in ((p_in.stdout, p_in), (p_out.stdin, p_out)):
+        writer.close()
+        writer = None
+        for stream, proc in ((p_in.stdout, p_in), (None, p_out)):
             try:
                 if stream:
                     stream.close()
