@@ -23,6 +23,7 @@ from src.audio import FFMPEG, build_ffmpeg_audio_args
 from src.config import (
     DEVICE,
     FONTS_DIR,
+    GPU_ID,
     MODEL_PATH,
     NO_WINDOW,
     OPTIONS,
@@ -32,6 +33,13 @@ from src.config import (
     log_message,
 )
 from src.subtitles import generate_subtitles
+
+try:
+    import PyNvVideoCodec as _nvc
+    HAS_NVDEC_ZERO_COPY: bool = DEVICE.type == "cuda"
+except Exception:
+    _nvc = None  # type: ignore[assignment]
+    HAS_NVDEC_ZERO_COPY = False
 
 _UPSCALE_LOCK = threading.Lock()
 _RIFE_LOCK = threading.Lock()
@@ -334,6 +342,71 @@ def _upscale_tensor_batch(tensor: torch.Tensor, target_size: tuple[int, int] | N
     return out_tensor
 
 
+def _iter_nvdec_batches(
+    input_path: str,
+    batch_size: int,
+    cancel_event: threading.Event | None = None,
+) -> Iterator[torch.Tensor]:
+    """Decode frames directly into CUDA tensors via PyNvVideoCodec (Zero-Copy NVDEC)."""
+    assert _nvc is not None
+    dec = _nvc.CreateThreadedDecoder(
+        input_path,
+        bufferSize=max(2, batch_size * 2),
+        gpuid=GPU_ID,
+        useDeviceMemory=True,
+        outputColorType=_nvc.OutputColorType.RGBP,
+    )
+    try:
+        while not (cancel_event and cancel_event.is_set()):
+            frames = dec.get_batch_frames(batch_size)
+            if not frames:
+                break
+            tensors = [torch.from_dlpack(fr).to(DEVICE).float().div_(255.0) for fr in frames]
+            yield torch.stack(tensors, dim=0)
+    finally:
+        del dec
+
+
+def _iter_input_batches(
+    input_path: str,
+    w: int,
+    h: int,
+    batch_size: int,
+    cancel_event: threading.Event | None = None,
+    subproc_tracker: SubprocTracker | None = None,
+) -> Iterator[torch.Tensor]:
+    """Yield (N, 3, H, W) GPU tensors using Zero-Copy NVDEC with FFmpeg pipe fallback."""
+    if HAS_NVDEC_ZERO_COPY:
+        try:
+            yield from _iter_nvdec_batches(input_path, batch_size, cancel_event)
+            return
+        except Exception as exc:
+            log_message(f"NVDEC Zero-Copy fallback to FFmpeg ({exc})")
+
+    p_in = subprocess.Popen(
+        [FFMPEG, "-hwaccel", "cuda", "-i", input_path, "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=30 * 10**6, creationflags=NO_WINDOW,
+    )
+    if subproc_tracker is not None:
+        subproc_tracker.add(p_in)
+    try:
+        yield from _iter_raw_batches(p_in, w, h, batch_size, cancel_event)
+        if p_in.stdout:
+            try:
+                p_in.stdout.close()
+            except Exception:
+                pass
+        p_in.wait()
+    finally:
+        if p_in.poll() is None:
+            try:
+                p_in.kill()
+            except Exception:
+                pass
+        if subproc_tracker is not None:
+            subproc_tracker.discard(p_in)
+
+
 def _iter_raw_batches(
     p_in: subprocess.Popen,
     w: int,
@@ -422,10 +495,6 @@ def _apply_watermark_60fps(
     extra_in, filter_a, audio_maps, _ = build_ffmpeg_audio_args(input_path, 1, 3)
     filter_total = f"{filter_v};{filter_a}" if filter_a else filter_v
 
-    p_in = subprocess.Popen(
-        [FFMPEG, "-hwaccel", "cuda", "-i", input_path, "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
-        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=30 * 10**6, creationflags=NO_WINDOW,
-    )
     p_out = subprocess.Popen(
         [
             FFMPEG, "-y",
@@ -437,15 +506,20 @@ def _apply_watermark_60fps(
         stdin=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=30 * 10**6, creationflags=NO_WINDOW,
     )
     if subproc_tracker is not None:
-        subproc_tracker.add(p_in)
         subproc_tracker.add(p_out)
 
     writer: _AsyncPipeWriter | None = None
     try:
         assert p_out.stdin is not None
         writer = _AsyncPipeWriter(p_out.stdin)
+        def _iter_single_frames() -> Iterator[tuple[int, torch.Tensor]]:
+            idx = 0
+            for batch_t in _iter_input_batches(input_path, w, h, 1, cancel_event, subproc_tracker):
+                yield idx, batch_t
+                idx += 1
+
         with torch.inference_mode():
-            for tensor, idx_in in generate_60fps_frames(p_in, w, h, fps, cancel_event):
+            for tensor, idx_in in generate_60fps_from_tensors(_iter_single_frames(), fps, cancel_event):
                 if cancel_event and cancel_event.is_set():
                     break
                 out_u8 = (tensor.mul(255).clamp(0, 255)).to(torch.uint8)
@@ -455,26 +529,18 @@ def _apply_watermark_60fps(
                     progress_callback(f"{idx_in}/{total_frames} ({pct}%)", idx_in, total_frames)
         writer.close()
         writer = None
-        for stream, proc in ((p_in.stdout, p_in), (None, p_out)):
-            try:
-                if stream:
-                    stream.close()
-            except Exception:
-                pass
-            proc.wait()
+        p_out.wait()
         return _finalize_atomic_output(p_out, tmp_output, output_path, cancel_event)
     except Exception as exc:
         log_message(f"60 fps pipeline error: {exc}")
-        for proc in (p_in, p_out):
-            try:
-                proc.kill()
-            except Exception:
-                pass
+        try:
+            p_out.kill()
+        except Exception:
+            pass
         _silent_remove(tmp_output)
         return False
     finally:
         if subproc_tracker is not None:
-            subproc_tracker.discard(p_in)
             subproc_tracker.discard(p_out)
         if DEVICE.type == "cuda":
             torch.cuda.empty_cache()
@@ -588,12 +654,7 @@ def upscale_and_watermark(
     extra_in, filter_a, audio_maps, _ = build_ffmpeg_audio_args(input_path, 1, 3)
     filter_total = f"{filter_v};{filter_a}" if filter_a else filter_v
 
-    frame_in_bytes = w * h * 3
     tmp_output = output_path + ".tmp.mp4"
-    p_in = subprocess.Popen(
-        [FFMPEG, "-hwaccel", "cuda", "-i", input_path, "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
-        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=30 * 10**6, creationflags=NO_WINDOW,
-    )
     p_out = subprocess.Popen(
         [
             FFMPEG, "-y",
@@ -605,20 +666,19 @@ def upscale_and_watermark(
         stdin=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=30 * 10**6, creationflags=NO_WINDOW,
     )
     if subproc_tracker is not None:
-        subproc_tracker.add(p_in)
         subproc_tracker.add(p_out)
 
     batch_size = 2 if (w * h) <= 480 * 854 else 1
     count = 0
     writer: _AsyncPipeWriter | None = None
     try:
-        assert p_out.stdin is not None and p_in.stdout is not None
+        assert p_out.stdin is not None
         writer = _AsyncPipeWriter(p_out.stdin)
         with torch.inference_mode():
             if use_60fps:
                 def _iter_upscaled_frames() -> Iterator[tuple[int, torch.Tensor]]:
                     idx_out = 0
-                    for tensor in _iter_raw_batches(p_in, w, h, batch_size, cancel_event):
+                    for tensor in _iter_input_batches(input_path, w, h, batch_size, cancel_event, subproc_tracker):
                         up_batch = _infer_ai_batch_gpu(tensor, target_size)
                         for b_i in range(up_batch.shape[0]):
                             yield idx_out, up_batch[b_i : b_i + 1]
@@ -632,7 +692,7 @@ def upscale_and_watermark(
                         pct = min(100, int((idx_in / total_frames) * 100))
                         progress_callback(f"{idx_in}/{total_frames} ({pct}%)", idx_in, total_frames)
             else:
-                for tensor in _iter_raw_batches(p_in, w, h, batch_size, cancel_event):
+                for tensor in _iter_input_batches(input_path, w, h, batch_size, cancel_event, subproc_tracker):
                     if cancel_event and cancel_event.is_set():
                         break
                     writer.write(_infer_ai_batch(tensor, target_size))
@@ -643,27 +703,19 @@ def upscale_and_watermark(
 
         writer.close()
         writer = None
-        for stream, proc in ((p_in.stdout, p_in), (None, p_out)):
-            try:
-                if stream:
-                    stream.close()
-            except Exception:
-                pass
-            proc.wait()
+        p_out.wait()
         return _finalize_atomic_output(p_out, tmp_output, output_path, cancel_event)
     except Exception as exc:
         log_message(f"Processing pipeline error: {exc}")
-        for proc in (p_in, p_out):
-            try:
-                proc.kill()
-            except Exception:
-                pass
+        try:
+            p_out.kill()
+        except Exception:
+            pass
         _silent_remove(tmp_output)
         return False
     finally:
         _silent_remove(ass_path)
         if subproc_tracker is not None:
-            subproc_tracker.discard(p_in)
             subproc_tracker.discard(p_out)
         if DEVICE.type == "cuda":
             torch.cuda.empty_cache()
