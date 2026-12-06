@@ -345,7 +345,7 @@ def _iter_raw_batches(
     assert p_in.stdout is not None
     frame_bytes = w * h * 3
     use_pinned = DEVICE.type == "cuda"
-    q: queue.Queue[torch.Tensor | None] = queue.Queue(maxsize=3)
+    q: queue.Queue[torch.Tensor | None] = queue.Queue(maxsize=1)
 
     def _reader() -> None:
         try:
@@ -608,7 +608,7 @@ def upscale_and_watermark(
         subproc_tracker.add(p_in)
         subproc_tracker.add(p_out)
 
-    batch_size = 4 if (w * h) <= 480 * 854 else (2 if (w * h) <= 720 * 1280 else 1)
+    batch_size = 2 if (w * h) <= 480 * 854 else 1
     count = 0
     writer: _AsyncPipeWriter | None = None
     try:
