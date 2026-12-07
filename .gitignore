@@ -15,6 +15,7 @@ dist/
 
 # Caches, logs, and temporary video files
 cache_transcripciones/
+cache_trt/
 *.log
 *.tmp.mp4
 .tmp_*

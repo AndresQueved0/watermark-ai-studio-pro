@@ -21,6 +21,7 @@ from spandrel import ModelLoader
 
 from src.audio import FFMPEG, build_ffmpeg_audio_args
 from src.config import (
+    BASE_DIR,
     DEVICE,
     FONTS_DIR,
     GPU_ID,
@@ -40,6 +41,17 @@ try:
 except Exception:
     _nvc = None  # type: ignore[assignment]
     HAS_NVDEC_ZERO_COPY = False
+
+try:
+    import onnx as _onnx  # noqa: F401
+    import tensorrt as _trt
+    HAS_TENSORRT: bool = DEVICE.type == "cuda"
+except Exception:
+    _trt = None  # type: ignore[assignment]
+    HAS_TENSORRT = False
+
+_TRT_CACHE_DIR: str = os.path.join(BASE_DIR, "cache_trt")
+_TRT_ENGINES: dict[tuple[int, int], tuple[Any, Any, torch.Tensor, torch.cuda.Stream]] = {}
 
 _UPSCALE_LOCK = threading.Lock()
 _RIFE_LOCK = threading.Lock()
@@ -330,8 +342,81 @@ class _AsyncPipeWriter:
             raise self._error
 
 
+def _get_trt_upscaler(h: int, w: int) -> tuple[Any, Any, torch.Tensor, torch.cuda.Stream] | None:
+    """Load or build a cached native TensorRT FP16 engine for static (1, 3, h, w)."""
+    if not HAS_TENSORRT or AI_MODEL is None:
+        return None
+    key = (h, w)
+    if key in _TRT_ENGINES:
+        return _TRT_ENGINES[key]
+    try:
+        os.makedirs(_TRT_CACHE_DIR, exist_ok=True)
+        engine_path = os.path.join(_TRT_CACHE_DIR, f"nomos_fp16_{h}x{w}.engine")
+        logger = _trt.Logger(_trt.Logger.WARNING)
+        if os.path.isfile(engine_path):
+            with open(engine_path, "rb") as f:
+                serialized = f.read()
+        else:
+            log_message(f"Building TensorRT FP16 cache for {w}x{h} (one-time ~15s)...")
+            inner = getattr(AI_MODEL, "model", AI_MODEL)
+            dummy = torch.zeros((1, 3, h, w), device=DEVICE, dtype=torch.float16)
+            fd, onnx_path = tempfile.mkstemp(suffix=".onnx")
+            os.close(fd)
+            try:
+                with torch.inference_mode():
+                    torch.onnx.export(
+                        inner, dummy, onnx_path,
+                        opset_version=17, input_names=["in"], output_names=["out"], dynamo=False,
+                    )
+                builder = _trt.Builder(logger)
+                network = builder.create_network(0)
+                parser = _trt.OnnxParser(network, logger)
+                with open(onnx_path, "rb") as f:
+                    if not parser.parse(f.read()):
+                        return None
+                config = builder.create_builder_config()
+                mem = builder.build_serialized_network(network, config)
+                if mem is None:
+                    return None
+                serialized = bytes(mem)
+                with open(engine_path, "wb") as f:
+                    f.write(serialized)
+                log_message(f"TensorRT FP16 engine cached: {os.path.basename(engine_path)}")
+            finally:
+                _silent_remove(onnx_path)
+
+        runtime = _trt.Runtime(logger)
+        engine = runtime.deserialize_cuda_engine(serialized)
+        ctx = engine.create_execution_context()
+        out_buf = torch.empty((1, 3, h * AI_SCALE, w * AI_SCALE), device=DEVICE, dtype=torch.float16)
+        stream = torch.cuda.Stream(device=DEVICE)
+        entry = (engine, ctx, out_buf, stream)
+        _TRT_ENGINES[key] = entry
+        return entry
+    except Exception as exc:
+        log_message(f"TensorRT fallback to PyTorch ({exc})")
+        return None
+
+
 def _upscale_tensor_batch(tensor: torch.Tensor, target_size: tuple[int, int] | None = None) -> torch.Tensor:
-    """Run NomosUni 4x in native FP16 on CUDA (with optional GPU downscale)."""
+    """Run NomosUni 4x via cached TensorRT FP16 or native PyTorch FP16 (with optional GPU downscale)."""
+    if DEVICE.type == "cuda" and tensor.shape[0] == 1 and HAS_TENSORRT:
+        trt_entry = _get_trt_upscaler(int(tensor.shape[2]), int(tensor.shape[3]))
+        if trt_entry is not None:
+            _engine, ctx, out_buf, trt_stream = trt_entry
+            inp_c = tensor.contiguous().half()
+            with torch.cuda.stream(trt_stream):
+                ctx.set_tensor_address("in", inp_c.data_ptr())
+                ctx.set_tensor_address("out", out_buf.data_ptr())
+                ctx.execute_async_v3(trt_stream.cuda_stream)
+                out_tensor = out_buf.float()
+                if target_size is not None and out_tensor.shape[2:] != target_size:
+                    out_tensor = F.interpolate(
+                        out_tensor, size=target_size, mode="bicubic", align_corners=False, antialias=True
+                    )
+            torch.cuda.current_stream(DEVICE).wait_stream(trt_stream)
+            return out_tensor
+
     if DEVICE.type == "cuda":
         tensor = tensor.to(memory_format=torch.channels_last).half()
     out_tensor = AI_MODEL(tensor).float()
